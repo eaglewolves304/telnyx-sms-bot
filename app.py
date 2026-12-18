@@ -72,6 +72,11 @@ def normalize_phone_number(num):
 
 
 def parse_fax_command(text):
+    """
+    Parses:
+      /fax <to> <pdf_url>
+      /fax <from> <to> <pdf_url>
+    """
     url_match = re.search(r"https?://\S+", text)
     if not url_match:
         return None
@@ -80,31 +85,20 @@ def parse_fax_command(text):
     before_url = text[:url_match.start()].strip()
     before_url = re.sub(r"^/fax(@\w+)?\s*", "", before_url).strip()
 
-    if not before_url:
-        return None
-
     tokens = before_url.split()
     if not tokens:
         return None
 
-    # Recipient is the last token before the URL
-    if is_phone_number(tokens[-1]):
+    if len(tokens) == 1 and is_phone_number(tokens[0]):
+        to_num = tokens[0]
+        from_num = TELNYX_FAX_NUMBER
+    elif len(tokens) >= 2 and is_phone_number(tokens[-1]) and is_phone_number(tokens[-2]):
         to_num = tokens[-1]
-        tokens = tokens[:-1]
+        from_num = tokens[-2]
     else:
         return None
 
-    # Sender number is second to last token (if it's a phone number)
-    if tokens and is_phone_number(tokens[-1]):
-        from_num = tokens[-1]
-        tokens = tokens[:-1]
-    else:
-        from_num = TELNYX_FAX_NUMBER
-
-    sender_name = " ".join(tokens).strip().replace('"', '').replace("'", "")
-
     return {
-        "name": sender_name[:50] if sender_name else "",
         "from": normalize_phone_number(from_num),
         "to": normalize_phone_number(to_num),
         "url": pdf_url
@@ -201,7 +195,7 @@ def send_telnyx_sms(to_number, text, from_number=None):
         return False
 
 
-def send_telnyx_fax(to_number, media_url, from_number=None, display_name=None):
+def send_telnyx_fax(to_number, media_url, from_number=None):
     if not TELNYX_API_KEY or not TELNYX_FAX_CONNECTION_ID:
         return {
             "success": False,
@@ -224,11 +218,6 @@ def send_telnyx_fax(to_number, media_url, from_number=None, display_name=None):
         "media_url": media_url
     }
 
-    if display_name:
-        clean_name = display_name.strip()[:50]
-        payload["from_display_name"] = clean_name
-        payload["header_text"] = clean_name
-
     try:
         resp = requests.post(url, json=payload, headers=headers, timeout=15)
         resp_data = resp.json()
@@ -237,8 +226,7 @@ def send_telnyx_fax(to_number, media_url, from_number=None, display_name=None):
             return {
                 "success": True,
                 "fax_id": fax_id,
-                "from": sender,
-                "display_name": display_name or ""
+                "from": sender
             }
         else:
             errors = resp_data.get("errors", [{"detail": resp.text}])
@@ -280,14 +268,16 @@ def handle_telegram_webhook():
         msg = "\n".join([
             "🤖 <b>Telnyx Gateway Active</b>",
             "",
-            f"<b>Default Fax Number:</b> <code>{TELNYX_FAX_NUMBER}</code>",
+            f"<b>Default Number:</b> <code>{TELNYX_FAX_NUMBER}</code>",
             f"<b>Connection ID:</b> <code>{TELNYX_FAX_CONNECTION_ID}</code>",
             "",
-            "<b>Send Fax Command:</b>",
-            "<code>/fax [Sender Name] [From Number] &lt;To Number&gt; &lt;PDF URL&gt;</code>",
+            "<b>Fax Commands:</b>",
+            "• <code>/fax &lt;to&gt; &lt;pdf_url&gt;</code>",
+            "• <code>/fax &lt;from&gt; &lt;to&gt; &lt;pdf_url&gt;</code>",
             "",
-            "<b>Example:</b>",
-            "<code>/fax Bambo Erika kKnowles +15619001133 +18889992997 https://.../doc.pdf</code>"
+            "<b>SMS Commands:</b>",
+            "• <code>/sms &lt;to&gt; &lt;message&gt;</code>",
+            "• <code>/smsfrom &lt;from&gt; &lt;to&gt; &lt;message&gt;</code>"
         ])
         send_telegram_message(msg, reply_to_message_id=msg_id, target_chat_id=incoming_chat_id)
         return Response(status=200)
@@ -296,42 +286,34 @@ def handle_telegram_webhook():
     if command == "/fax":
         parsed = parse_fax_command(text)
         if parsed:
-            name_label = f"'{parsed['name']}' " if parsed["name"] else ""
-            submit_msg = "\n".join([
-                f"⏳ Submitting fax from <b>{name_label}</b><code>{parsed['from']}</code> to <code>{parsed['to']}</code>..."
-            ])
+            submit_msg = f"⏳ Submitting fax from <code>{parsed['from']}</code> to <code>{parsed['to']}</code>..."
             send_telegram_message(submit_msg, reply_to_message_id=msg_id, target_chat_id=incoming_chat_id)
 
             result = send_telnyx_fax(
                 to_number=parsed["to"],
                 media_url=parsed["url"],
-                from_number=parsed["from"],
-                display_name=parsed["name"]
+                from_number=parsed["from"]
             )
 
             if result.get("success"):
-                name_line = f"<b>Header Name:</b> {result.get('display_name')}" if result.get("display_name") else ""
-                success_lines = [
+                success_msg = "\n".join([
                     "📤 <b>Fax Queued Successfully</b>",
                     f"<b>From:</b> <code>{result.get('from')}</code>",
-                ]
-                if name_line:
-                    success_lines.append(name_line)
-                success_lines.extend([
                     f"<b>To:</b> <code>{parsed['to']}</code>",
                     f"<b>Fax ID:</b> <code>{result.get('fax_id')}</code>"
                 ])
-                send_telegram_message("\n".join(success_lines), reply_to_message_id=msg_id, target_chat_id=incoming_chat_id)
+                send_telegram_message(success_msg, reply_to_message_id=msg_id, target_chat_id=incoming_chat_id)
             else:
                 err_msg = f"❌ <b>Fax Submission Error:</b>\n{result.get('error')}"
                 send_telegram_message(err_msg, reply_to_message_id=msg_id, target_chat_id=incoming_chat_id)
         else:
             usage_msg = "\n".join([
                 "⚠️ <b>Usage:</b>",
-                "<code>/fax [Sender Name] [From Number] &lt;To Number&gt; &lt;PDF URL&gt;</code>",
+                "• <code>/fax &lt;to_number&gt; &lt;pdf_url&gt;</code>",
+                "• <code>/fax &lt;from_number&gt; &lt;to_number&gt; &lt;pdf_url&gt;</code>",
                 "",
                 "<b>Example:</b>",
-                "<code>/fax Bambo Erika kKnowles +15619001133 +18889992997 https://www.w3.org/WAI/ER/tests/xhtml/testfiles/resources/pdf/dummy.pdf</code>"
+                "<code>/fax +15619001133 +18889992997 https://www.w3.org/WAI/ER/tests/xhtml/testfiles/resources/pdf/dummy.pdf</code>"
             ])
             send_telegram_message(usage_msg, reply_to_message_id=msg_id, target_chat_id=incoming_chat_id)
         return Response(status=200)
@@ -356,7 +338,7 @@ def handle_telegram_webhook():
                 send_telegram_message(f"❌ Failed to send SMS to <code>{parts[1]}</code>", reply_to_message_id=msg_id, target_chat_id=incoming_chat_id)
         return Response(status=200)
 
-    # Direct Reply to an incoming SMS notification
+    # Direct SMS reply
     if reply_to:
         replied_msg_id = reply_to.get("message_id")
         target_number = TELEGRAM_REPLY_MAP.get(replied_msg_id)
