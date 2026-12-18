@@ -88,7 +88,7 @@ def send_telegram_document(file_bytes: bytes, filename: str, caption: str = "", 
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendDocument"
     data = {
         "chat_id": chat,
-        "caption": caption,
+        "caption": caption[:1024],  # Telegram caption max length
         "parse_mode": "HTML"
     }
     files = {
@@ -96,13 +96,35 @@ def send_telegram_document(file_bytes: bytes, filename: str, caption: str = "", 
     }
 
     try:
-        resp = requests.post(url, data=data, files=files, timeout=35)
-        resp.raise_for_status()
-        logger.info(f"Successfully forwarded PDF {filename} to Telegram.")
-        return True
+        resp = requests.post(url, data=data, files=files, timeout=40)
+        resp_data = resp.json()
+        if resp_data.get("ok"):
+            logger.info(f"Successfully uploaded PDF {filename} to Telegram.")
+            return True
+        else:
+            logger.error(f"Telegram sendDocument error: {resp_data}")
+            return False
     except Exception as e:
         logger.error(f"Failed to send document to Telegram: {e}")
         return False
+
+
+def download_pdf(media_url: str) -> bytes:
+    """Smart download for S3 pre-signed URLs and Telnyx API media endpoints."""
+    # Pre-signed S3 URLs must NOT have Authorization headers
+    if "amazonaws.com" in media_url or "X-Amz-Signature" in media_url:
+        resp = requests.get(media_url, timeout=30)
+    else:
+        headers = {"Authorization": f"Bearer {TELNYX_API_KEY}"} if TELNYX_API_KEY else {}
+        resp = requests.get(media_url, headers=headers, timeout=30)
+        # Fallback if authenticated request was rejected
+        if resp.status_code in [400, 401, 403]:
+            resp = requests.get(media_url, timeout=30)
+
+    if resp.status_code == 200 and resp.content:
+        return resp.content
+    logger.error(f"PDF download failed with status {resp.status_code}")
+    return None
 
 
 def send_telnyx_sms(to_number: str, text: str, from_number: str = None) -> bool:
@@ -175,7 +197,7 @@ def send_telnyx_fax(to_number: str, media_url: str) -> dict:
 
 @app.route("/", methods=["GET"])
 def health_check():
-    """Health check and status dashboard."""
+    """Health check endpoint."""
     return jsonify({
         "status": "online",
         "service": "Telnyx SMS, Voice & Fax Gateway",
@@ -219,7 +241,6 @@ def handle_telegram_webhook():
     if not text:
         return Response(status=200)
 
-    # Normalize command to handle /status@BotName
     command = text.split()[0].lower().split("@")[0]
 
     # 1. Command: /start, /help, /status
@@ -444,18 +465,15 @@ def handle_fax_webhook():
         )
 
         if media_url:
-            try:
-                headers = {"Authorization": f"Bearer {TELNYX_API_KEY}"} if TELNYX_API_KEY else {}
-                pdf_resp = requests.get(media_url, headers=headers, timeout=25)
-
-                if pdf_resp.status_code == 200 and pdf_resp.content:
-                    filename = f"Fax_{from_number}_{int(time.time())}.pdf"
-                    send_telegram_document(pdf_resp.content, filename=filename, caption=caption)
-                else:
+            pdf_bytes = download_pdf(media_url)
+            if pdf_bytes:
+                filename = f"Fax_{from_number}_{int(time.time())}.pdf"
+                success = send_telegram_document(pdf_bytes, filename=filename, caption=caption)
+                if not success:
+                    # Fallback to direct link if Telegram upload fails
                     send_telegram_message(f"{caption}\n\nDirect PDF Link: {media_url}")
-            except Exception as e:
-                logger.error(f"Error downloading fax PDF: {e}")
-                send_telegram_message(f"{caption}\n\n⚠️ Error downloading PDF: {str(e)}")
+            else:
+                send_telegram_message(f"{caption}\n\nDirect PDF Link: {media_url}")
         else:
             send_telegram_message(caption)
 
