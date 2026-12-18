@@ -1,823 +1,464 @@
-from flask import Flask, request
-import requests
 import os
+import re
 import time
-from datetime import datetime
-from threading import RLock
+import logging
+import requests
+from flask import Flask, request, jsonify, Response
+
+# ==============================================================================
+# CONFIGURATION & LOGGING
+# ==============================================================================
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s"
+)
+logger = logging.getLogger("telnyx_bot")
 
 app = Flask(__name__)
 
-# ======================
-# CONFIG
-# ======================
+BOT_TOKEN = os.environ.get("BOT_TOKEN")
+CHAT_ID = os.environ.get("CHAT_ID")
+TELNYX_API_KEY = os.environ.get("TELNYX_API_KEY")
+TELNYX_FAX_NUMBER = os.environ.get("TELNYX_FAX_NUMBER")
+TELNYX_FAX_CONNECTION_ID = os.environ.get("TELNYX_FAX_CONNECTION_ID")
 
-BOT_TOKEN = os.getenv("BOT_TOKEN")
-CHAT_ID = os.getenv("CHAT_ID")
-TELNYX_API_KEY = os.getenv("TELNYX_API_KEY")
+# In-memory stores
+PROCESSED_EVENTS = {}       # event_id -> timestamp (for deduplication)
+CALL_STATES = {}            # call_control_id -> dict(from, to, answered, start_time)
+TELEGRAM_REPLY_MAP = {}     # telegram_message_id -> phone_number
 
-TELNYX_FAX_NUMBER = os.getenv("TELNYX_FAX_NUMBER")
-TELNYX_FAX_CONNECTION_ID = os.getenv("TELNYX_FAX_CONNECTION_ID")
-
-if not BOT_TOKEN or not CHAT_ID:
-    raise Exception("Missing Telegram environment variables")
-
-# ======================
-# MEMORY
-# ======================
-
-sessions = {}
-active_calls = {}
-processed_events = {}
-
-memory_lock = RLock()
-
-SESSION_WINDOW = 30 * 60
-EVENT_CACHE_DURATION = 24 * 60 * 60
-
-# ======================
-# TIME HELPERS
-# ======================
-
-def now_ts():
-    return int(time.time())
+DEDUPLICATION_TTL = 300     # 5 minutes memory for duplicate events
 
 
-def now_readable():
-    return datetime.now().strftime("%Y-%m-%d %H:%M")
-
-
-# ======================
-# DUPLICATE PROTECTION
-# ======================
-
-def is_duplicate(category, event_id):
-
+# ==============================================================================
+# HELPER FUNCTIONS
+# ==============================================================================
+def is_duplicate_event(event_id: str) -> bool:
+    """Check and record event IDs to prevent duplicate webhook processing."""
     if not event_id:
         return False
+    current_time = time.time()
+    # Clean expired records
+    expired_keys = [k for k, v in PROCESSED_EVENTS.items() if current_time - v > DEDUPLICATION_TTL]
+    for k in expired_keys:
+        del PROCESSED_EVENTS[k]
 
-    key = f"{category}:{event_id}"
-
-    with memory_lock:
-
-        current_time = now_ts()
-
-        expired = [
-            k for k, timestamp in processed_events.items()
-            if current_time - timestamp > EVENT_CACHE_DURATION
-        ]
-
-        for k in expired:
-            processed_events.pop(k, None)
-
-        if key in processed_events:
-            return True
-
-        processed_events[key] = current_time
-
-        return False
-
-
-# ======================
-# TELEGRAM NOTIFICATIONS
-# ======================
-
-def send_telegram(text):
-
-    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
-
-    try:
-
-        # Telegram has a message length limit.
-        for i in range(0, len(text), 3500):
-
-            response = requests.post(
-                url,
-                json={
-                    "chat_id": CHAT_ID,
-                    "text": text[i:i + 3500]
-                },
-                timeout=10
-            )
-
-            if not response.ok:
-                print(
-                    "TELEGRAM FAILED:",
-                    response.status_code,
-                    flush=True
-                )
-                return False
-
+    if event_id in PROCESSED_EVENTS:
+        logger.info(f"Duplicate event ignored: {event_id}")
         return True
 
+    PROCESSED_EVENTS[event_id] = current_time
+    return False
+
+
+def send_telegram_message(text: str, reply_to_message_id: int = None) -> dict:
+    """Send text message to Telegram."""
+    if not BOT_TOKEN or not CHAT_ID:
+        logger.error("Missing BOT_TOKEN or CHAT_ID.")
+        return {}
+
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
+    payload = {
+        "chat_id": CHAT_ID,
+        "text": text,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True
+    }
+    if reply_to_message_id:
+        payload["reply_to_message_id"] = reply_to_message_id
+
+    try:
+        resp = requests.post(url, json=payload, timeout=10)
+        resp.raise_for_status()
+        return resp.json().get("result", {})
     except Exception as e:
+        logger.error(f"Failed to send Telegram message: {e}")
+        return {}
 
-        print(
-            "TELEGRAM ERROR:",
-            type(e).__name__,
-            flush=True
-        )
 
+def send_telegram_document(file_bytes: bytes, filename: str, caption: str = "") -> bool:
+    """Upload and send a PDF document directly to Telegram."""
+    if not BOT_TOKEN or not CHAT_ID:
+        logger.error("Missing BOT_TOKEN or CHAT_ID.")
+        return False
+
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendDocument"
+    data = {
+        "chat_id": CHAT_ID,
+        "caption": caption,
+        "parse_mode": "HTML"
+    }
+    files = {
+        "document": (filename, file_bytes, "application/pdf")
+    }
+
+    try:
+        resp = requests.post(url, data=data, files=files, timeout=30)
+        resp.raise_for_status()
+        logger.info(f"Successfully forwarded document {filename} to Telegram.")
+        return True
+    except Exception as e:
+        logger.error(f"Failed to send document to Telegram: {e}")
         return False
 
 
-# ======================
-# SESSION HELPERS
-# ======================
+def send_telnyx_sms(to_number: str, text: str, from_number: str = None) -> bool:
+    """Send outbound SMS through Telnyx."""
+    if not TELNYX_API_KEY:
+        logger.error("Missing TELNYX_API_KEY.")
+        return False
 
-def session_key(a, b):
-    return f"{a}→{b}"
+    sender = from_number or TELNYX_FAX_NUMBER
+    url = "https://api.telnyx.com/v2/messages"
+    headers = {
+        "Authorization": f"Bearer {TELNYX_API_KEY}",
+        "Content-Type": "application/json"
+    }
+    payload = {
+        "from": sender,
+        "to": to_number,
+        "text": text
+    }
+
+    try:
+        resp = requests.post(url, json=payload, headers=headers, timeout=10)
+        resp.raise_for_status()
+        logger.info(f"SMS successfully sent to {to_number}")
+        return True
+    except Exception as e:
+        logger.error(f"Failed to send Telnyx SMS: {e}")
+        return False
 
 
-def clean_sessions():
+def send_telnyx_fax(to_number: str, media_url: str) -> dict:
+    """Send outbound Fax through Telnyx v2 API."""
+    if not TELNYX_API_KEY or not TELNYX_FAX_NUMBER or not TELNYX_FAX_CONNECTION_ID:
+        error_msg = "Missing Telnyx Fax credentials (TELNYX_API_KEY, TELNYX_FAX_NUMBER, or TELNYX_FAX_CONNECTION_ID)."
+        logger.error(error_msg)
+        return {"success": False, "error": error_msg}
 
-    with memory_lock:
+    url = "https://api.telnyx.com/v2/faxes"
+    headers = {
+        "Authorization": f"Bearer {TELNYX_API_KEY}",
+        "Content-Type": "application/json"
+    }
+    payload = {
+        "connection_id": TELNYX_FAX_CONNECTION_ID,
+        "to": to_number,
+        "from": TELNYX_FAX_NUMBER,
+        "media_url": media_url
+    }
 
-        expired = [
-            k for k, s in sessions.items()
-            if now_ts() - s["last_update"] > SESSION_WINDOW
-        ]
-
-        for k in expired:
-            sessions.pop(k, None)
-
-
-def get_session(key):
-
-    clean_sessions()
-
-    with memory_lock:
-        return sessions.get(key)
-
-
-def update_session(
-    from_number,
-    to_number,
-    msg,
-    msg_type
-):
-
-    key = session_key(from_number, to_number)
-
-    with memory_lock:
-
-        s = get_session(key)
-
-        if not s:
-
-            s = {
-                "from": from_number,
-                "to": to_number,
-                "last": msg,
-                "type": msg_type,
-                "created": now_readable(),
-                "last_update": now_ts(),
-                "count": 1
-            }
-
-            sessions[key] = s
-
+    try:
+        resp = requests.post(url, json=payload, headers=headers, timeout=15)
+        resp_data = resp.json()
+        if resp.status_code in [200, 201, 202]:
+            fax_id = resp_data.get("data", {}).get("id", "Unknown")
+            logger.info(f"Outbound fax queued: {fax_id} to {to_number}")
+            return {"success": True, "fax_id": fax_id}
         else:
-
-            s["last"] = msg
-            s["type"] = msg_type
-            s["last_update"] = now_ts()
-            s["count"] += 1
-
-        return key, s
-
-
-# ======================
-# WHATSAPP STYLE INBOX
-# ======================
-
-def inbox():
-
-    clean_sessions()
-
-    with memory_lock:
-
-        if not sessions:
-            return "📱 INBOX EMPTY"
-
-        text = "📱 WHATSAPP STYLE INBOX\n\n"
-
-        sorted_sessions = sorted(
-            sessions.items(),
-            key=lambda item: item[1]["last_update"],
-            reverse=True
-        )
-
-        for k, s in sorted_sessions:
-
-            text += (
-                f"{k}\n"
-                f"💬 {s['last']}\n"
-                f"📌 {s['type']}\n"
-                f"🕒 {s['created']}\n"
-                f"🔁 {s['count']} msgs\n\n"
-            )
-
-        return text
+            errors = resp_data.get("errors", [{"detail": resp.text}])
+            error_text = errors[0].get("detail", resp.text)
+            logger.error(f"Telnyx Fax submission failed: {error_text}")
+            return {"success": False, "error": error_text}
+    except Exception as e:
+        logger.error(f"Exception during Telnyx Fax send: {e}")
+        return {"success": False, "error": str(e)}
 
 
-# ======================
-# SMS → TELEGRAM
-# ======================
+# ==============================================================================
+# FLASK ROUTES
+# ==============================================================================
+
+@app.route("/", methods=["GET"])
+def health_check():
+    """Health check endpoint for Render."""
+    return jsonify({
+        "status": "online",
+        "service": "Telnyx SMS, Voice & Fax Gateway",
+        "fax_number": TELNYX_FAX_NUMBER or "Not Configured"
+    }), 200
+
 
 @app.route("/sms", methods=["POST"])
-def sms():
+def handle_incoming_sms():
+    """Telnyx Inbound Messaging Webhook."""
+    data = request.get_json(silent=True) or {}
+    event_data = data.get("data", {})
+    event_id = event_data.get("id")
+    event_type = event_data.get("event_type")
 
-    try:
+    if is_duplicate_event(event_id):
+        return Response(status=200)
 
-        data = request.get_json(silent=True) or {}
+    if event_type == "message.received":
+        payload = event_data.get("payload", {})
+        from_number = payload.get("from", {}).get("phone_number", "Unknown")
+        to_number = payload.get("to", [{}])[0].get("phone_number", "")
+        text = payload.get("text", "(No text content)")
 
-        event = data.get("data", {})
-        event_type = event.get("event_type")
-        payload = event.get("payload", {})
-
-        # Only process incoming SMS.
-
-        if event_type != "message.received":
-            return {"ok": True, "ignored": True}
-
-        msg = payload.get("text") or ""
-        sender = payload["from"]["phone_number"]
-        to_number = payload["to"][0]["phone_number"]
-
-        # Prevent duplicate SMS notifications.
-
-        sms_id = payload.get("id") or event.get("id")
-
-        if not sms_id:
-            return {"error": "Missing SMS ID"}, 400
-
-        if is_duplicate("sms", sms_id):
-
-            print(
-                "DUPLICATE SMS IGNORED",
-                flush=True
-            )
-
-            return {"ok": True, "duplicate": True}
-
-        update_session(
-            sender,
-            to_number,
-            msg,
-            "SMS"
+        telegram_text = (
+            f"💬 <b>New SMS Received</b>\n"
+            f"<b>From:</b> <code>{from_number}</code>\n"
+            f"<b>To:</b> <code>{to_number}</code>\n\n"
+            f"{text}"
         )
+        msg_result = send_telegram_message(telegram_text)
+        telegram_msg_id = msg_result.get("message_id")
 
-        send_telegram(
-            f"📩 SMS\n\n"
-            f"From: {sender}\n"
-            f"To: {to_number}\n\n"
-            f"{msg}\n\n"
-            f"{inbox()}"
-        )
+        if telegram_msg_id:
+            TELEGRAM_REPLY_MAP[telegram_msg_id] = from_number
 
-        return {"ok": True}
+    return Response(status=200)
 
-    except Exception as e:
-
-        print(
-            "SMS ERROR:",
-            type(e).__name__,
-            flush=True
-        )
-
-        return {"error": "sms failed"}, 500
-
-
-# ======================
-# TELEGRAM → SMS
-# ======================
-
-@app.route("/telegram", methods=["POST"])
-def telegram():
-
-    try:
-
-        data = request.get_json(silent=True) or {}
-
-        message = data.get("message", {})
-
-        incoming_chat_id = str(
-            message.get("chat", {}).get("id", "")
-        )
-
-        # Only accept commands from your chat.
-
-        if incoming_chat_id != str(CHAT_ID):
-            return {"ok": True, "ignored": True}
-
-        # Prevent duplicate Telegram commands.
-
-        if is_duplicate(
-            "telegram",
-            data.get("update_id")
-        ):
-            return {"ok": True, "duplicate": True}
-
-        msg = message.get("text", "")
-
-        if not msg:
-
-            return {"ok": True}
-
-        # Display available commands.
-
-        if msg == "/help":
-
-            send_telegram(
-                "📱 AVAILABLE COMMANDS\n\n"
-                "/inbox — View conversations\n\n"
-                "/reply number message — Reply to SMS\n\n"
-                "/help — Show commands"
-            )
-
-            return {"ok": True}
-
-        if not msg.startswith("/reply "):
-
-            send_telegram(inbox())
-
-            return {"ok": True}
-
-        parts = msg.split(" ", 2)
-
-        if len(parts) < 3:
-
-            send_telegram(
-                "⚠️ Use /reply number message"
-            )
-
-            return {"ok": True}
-
-        number = parts[1]
-        text = parts[2]
-
-        clean_sessions()
-
-        # Find the original conversation.
-
-        with memory_lock:
-
-            matching_sessions = [
-                s.copy() for s in sessions.values()
-                if s["from"] == number
-            ]
-
-        if not matching_sessions:
-
-            send_telegram(
-                "❌ No active conversation found.\n\n"
-                "The reply window is 30 minutes."
-            )
-
-            return {"ok": True}
-
-        # Avoid sending from the wrong number.
-
-        if len(matching_sessions) > 1:
-
-            send_telegram(
-                "⚠️ Multiple conversations found "
-                "for this number.\n\n"
-                "SMS not sent to avoid using "
-                "the wrong sender number."
-            )
-
-            return {"ok": True}
-
-        conversation = matching_sessions[0]
-
-        from_number = conversation["to"]
-        to_number = conversation["from"]
-
-        if not TELNYX_API_KEY:
-
-            send_telegram(
-                "❌ TELNYX_API_KEY is missing."
-            )
-
-            return {"ok": True}
-
-        url = "https://api.telnyx.com/v2/messages"
-
-        headers = {
-            "Authorization": f"Bearer {TELNYX_API_KEY}",
-            "Content-Type": "application/json"
-        }
-
-        response = requests.post(
-            url,
-            json={
-                "from": from_number,
-                "to": to_number,
-                "text": text
-            },
-            headers=headers,
-            timeout=15
-        )
-
-        # Only confirm when Telnyx accepts the SMS.
-
-        if response.ok:
-
-            update_session(
-                to_number,
-                from_number,
-                text,
-                "OUTGOING"
-            )
-
-            send_telegram(
-                f"✅ SENT TO TELNYX\n\n"
-                f"From: {from_number}\n"
-                f"To: {to_number}\n\n"
-                f"{text}\n\n"
-                f"{inbox()}"
-            )
-
-        else:
-
-            print(
-                "TELNYX SMS FAILED:",
-                response.status_code,
-                flush=True
-            )
-
-            send_telegram(
-                f"❌ SMS FAILED\n\n"
-                f"From: {from_number}\n"
-                f"To: {to_number}\n"
-                f"HTTP: {response.status_code}"
-            )
-
-        return {"ok": True}
-
-    except Exception as e:
-
-        print(
-            "TELEGRAM COMMAND ERROR:",
-            type(e).__name__,
-            flush=True
-        )
-
-        return {"error": "telegram failed"}, 500
-
-
-# ======================
-# VOICE / CALL EVENTS
-# ======================
 
 @app.route("/voice", methods=["POST"])
-def voice():
+def handle_voice_webhook():
+    """Telnyx Voice / Call Control Webhook."""
+    data = request.get_json(silent=True) or {}
+    event_data = data.get("data", {})
+    event_id = event_data.get("id")
+    event_type = event_data.get("event_type")
+    payload = event_data.get("payload", {})
 
-    try:
+    if is_duplicate_event(event_id):
+        return Response(status=200)
 
-        data = request.get_json(silent=True) or {}
+    call_control_id = payload.get("call_control_id") or payload.get("call_leg_id")
+    direction = payload.get("direction", "incoming")
 
-        event_data = data.get("data", {})
-        event = event_data.get("event_type", "")
-        payload = event_data.get("payload", {})
+    # Suppress all outbound call events
+    if direction == "outbound":
+        return Response(status=200)
 
-        call_id = (
-            payload.get("call_control_id")
-            or payload.get("call_leg_id")
-        )
+    from_number = payload.get("from", "Unknown")
+    to_number = payload.get("to", "Unknown")
 
-        from_number = payload.get("from")
-        to_number = payload.get("to")
-
-        direction = str(
-            payload.get("direction") or ""
-        ).lower()
-
-        if event not in [
-            "call.initiated",
-            "call.answered",
-            "call.hangup"
-        ]:
-
-            return {"ok": True, "ignored": True}
-
-        if not call_id:
-
-            return {"ok": True, "ignored": True}
-
-        # Prevent duplicate call events.
-
-        event_id = event_data.get("id")
-
-        if is_duplicate(
-            "voice",
-            event_id or f"{call_id}:{event}"
-        ):
-            return {"ok": True, "duplicate": True}
-
-        notification = None
-
-        with memory_lock:
-
-            existing_call = active_calls.get(call_id)
-
-            # Suppress outgoing call notifications.
-
-            if (
-                direction in ["outgoing", "outbound"]
-                or (
-                    existing_call
-                    and existing_call.get("outgoing")
-                )
-            ):
-
-                if event == "call.hangup":
-
-                    active_calls.pop(call_id, None)
-
-                else:
-
-                    active_calls[call_id] = {
-                        "outgoing": True
-                    }
-
-                return {"ok": True, "outgoing": True}
-
-            # ======================
-            # CALL START / RINGING
-            # ======================
-
-            if event == "call.initiated":
-
-                active_calls[call_id] = {
-                    "from": from_number,
-                    "to": to_number,
-                    "answered": False,
-                    "time": now_readable()
-                }
-
-                notification = (
-                    f"📞 RINGING\n"
-                    f"From: {from_number}\n"
-                    f"To: {to_number}\n"
-                    f"Time: {now_readable()}"
-                )
-
-            # ======================
-            # CALL ANSWERED
-            # ======================
-
-            elif event == "call.answered":
-
-                call = active_calls.get(call_id)
-
-                if call:
-
-                    call["answered"] = True
-
-                    call["answered_at"] = now_ts()
-
-                    notification = (
-                        f"📞 ANSWERED\n"
-                        f"From: {call['from']}\n"
-                        f"To: {call['to']}\n"
-                        f"Time: {now_readable()}"
-                    )
-
-            # ======================
-            # CALL ENDED / MISSED
-            # ======================
-
-            elif event == "call.hangup":
-
-                call = active_calls.pop(
-                    call_id,
-                    None
-                )
-
-                if not call:
-                    return {"ok": True}
-
-                if not call["answered"]:
-
-                    notification = (
-                        f"📞 MISSED CALL\n"
-                        f"From: {call['from']}\n"
-                        f"To: {call['to']}\n"
-                        f"Time: {call['time']}"
-                    )
-
-                else:
-
-                    duration = max(
-                        0,
-                        now_ts() - call.get(
-                            "answered_at",
-                            now_ts()
-                        )
-                    )
-
-                    minutes, seconds = divmod(
-                        duration,
-                        60
-                    )
-
-                    notification = (
-                        f"📞 CALL ENDED\n"
-                        f"From: {call['from']}\n"
-                        f"To: {call['to']}\n"
-                        f"Time: {now_readable()}\n"
-                        f"Duration: "
-                        f"{minutes}m {seconds}s"
-                    )
-
-        if notification:
-
-            send_telegram(notification)
-
-        return {"ok": True}
-
-    except Exception as e:
-
-        print(
-            "VOICE ERROR:",
-            type(e).__name__,
-            flush=True
-        )
-
-        return {"error": "voice failed"}, 500
-
-
-# ======================
-# FAX OUTGOING
-# ======================
-
-def send_fax(to_number, pdf_url):
-
-    try:
-
-        if not all([
-            TELNYX_API_KEY,
-            TELNYX_FAX_NUMBER,
-            TELNYX_FAX_CONNECTION_ID
-        ]):
-
-            send_telegram(
-                "❌ FAX configuration is incomplete."
-            )
-
-            return {"error": "Missing fax configuration"}
-
-        url = "https://api.telnyx.com/v2/faxes"
-
-        headers = {
-            "Authorization": f"Bearer {TELNYX_API_KEY}",
-            "Content-Type": "application/json"
-        }
-
-        response = requests.post(
-            url,
-            json={
-                "from": TELNYX_FAX_NUMBER,
+    if event_type in ["call.initiated", "call.ringing"]:
+        if call_control_id and call_control_id not in CALL_STATES:
+            CALL_STATES[call_control_id] = {
+                "from": from_number,
                 "to": to_number,
-                "connection_id": TELNYX_FAX_CONNECTION_ID,
-                "media_url": pdf_url
-            },
-            headers=headers,
-            timeout=30
-        )
-
-        if response.ok:
-
-            send_telegram(
-                f"📠 FAX SUBMITTED\n"
-                f"To: {to_number}"
+                "answered": False,
+                "start_time": time.time()
+            }
+            send_telegram_message(
+                f"📞 <b>Incoming Call Ringing...</b>\n"
+                f"<b>From:</b> <code>{from_number}</code>\n"
+                f"<b>To:</b> <code>{to_number}</code>"
             )
 
-        else:
+    elif event_type == "call.answered":
+        if call_control_id in CALL_STATES:
+            CALL_STATES[call_control_id]["answered"] = True
+        # Suppress answered call notifications as requested
 
-            send_telegram(
-                f"❌ FAX FAILED\n"
-                f"To: {to_number}\n"
-                f"HTTP: {response.status_code}"
-            )
+    elif event_type == "call.hangup":
+        call_info = CALL_STATES.pop(call_control_id, None)
+        if call_info:
+            # If the call ended without being answered, notify of missed call
+            if not call_info.get("answered"):
+                send_telegram_message(
+                    f"⚠️ <b>Missed Call Alert</b>\n"
+                    f"<b>From:</b> <code>{call_info.get('from')}</code>\n"
+                    f"<b>To:</b> <code>{call_info.get('to')}</code>"
+                )
+        # Answered calls that hang up are suppressed
 
-        return response.json()
+    return Response(status=200)
 
-    except Exception as e:
-
-        print(
-            "FAX SEND ERROR:",
-            type(e).__name__,
-            flush=True
-        )
-
-        send_telegram(
-            "❌ FAX PROCESSING ERROR"
-        )
-
-        return {"error": "fax failed"}
-
-
-# ======================
-# FAX INBOUND ALERTS
-# ======================
 
 @app.route("/fax", methods=["POST"])
-def fax():
+def handle_fax_webhook():
+    """Telnyx Fax Webhook for incoming faxes and status updates."""
+    data = request.get_json(silent=True) or {}
+    event_data = data.get("data", {})
+    event_id = event_data.get("id")
+    event_type = event_data.get("event_type")
+    payload = event_data.get("payload", {})
 
-    try:
+    if is_duplicate_event(event_id):
+        return Response(status=200)
 
-        data = request.get_json(silent=True) or {}
+    fax_id = payload.get("fax_id") or payload.get("id", "Unknown")
+    from_number = payload.get("from", "Unknown")
+    to_number = payload.get("to", "Unknown")
+    page_count = payload.get("page_count", "N/A")
 
-        event_data = data.get("data", {})
-        event = event_data.get("event_type", "")
-        payload = event_data.get("payload", {})
+    # 1. Handle Received Fax
+    if event_type in ["fax.received", "fax.media.processed"]:
+        media_url = payload.get("media_url") or payload.get("file_url")
 
-        if event not in [
-            "fax.received",
-            "fax.delivered",
-            "fax.failed"
-        ]:
-
-            return {"ok": True, "ignored": True}
-
-        if is_duplicate(
-            "fax",
-            event_data.get("id")
-            or (
-                f"{payload.get('fax_id')}:{event}"
-                if payload.get("fax_id")
-                else None
-            )
-        ):
-
-            return {"ok": True, "duplicate": True}
-
-        from_number = payload.get("from")
-        to_number = payload.get("to")
-
-        status = payload.get("status", event)
-
-        media_url = (
-            payload.get("media_url")
-            or payload.get("document_url")
-        )
-
-        if event == "fax.received":
-            heading = "📠 FAX RECEIVED"
-
-        elif event == "fax.delivered":
-            heading = "📠 FAX DELIVERED"
-
-        else:
-            heading = "❌ FAX FAILED"
-
-        notification = (
-            f"{heading}\n"
-            f"From: {from_number}\n"
-            f"To: {to_number}\n"
-            f"Status: {status}\n"
-            f"Time: {now_readable()}"
+        caption = (
+            f"📠 <b>Incoming Fax Received</b>\n"
+            f"<b>From:</b> <code>{from_number}</code>\n"
+            f"<b>To:</b> <code>{to_number}</code>\n"
+            f"<b>Pages:</b> {page_count}\n"
+            f"<b>Fax ID:</b> <code>{fax_id}</code>"
         )
 
         if media_url:
+            try:
+                # Download PDF with authentication headers if required by Telnyx
+                headers = {"Authorization": f"Bearer {TELNYX_API_KEY}"} if TELNYX_API_KEY else {}
+                pdf_resp = requests.get(media_url, headers=headers, timeout=25)
 
-            notification += f"\n\nFile:\n{media_url}"
+                if pdf_resp.status_code == 200 and pdf_resp.content:
+                    filename = f"Fax_{from_number}_{int(time.time())}.pdf"
+                    send_telegram_document(pdf_resp.content, filename=filename, caption=caption)
+                else:
+                    send_telegram_message(
+                        f"{caption}\n\n"
+                        f"⚠️ <i>Could not download PDF attachment (HTTP {pdf_resp.status_code}).</i>\n"
+                        f"Direct link: {media_url}"
+                    )
+            except Exception as e:
+                logger.error(f"Error downloading fax PDF: {e}")
+                send_telegram_message(f"{caption}\n\n⚠️ Error downloading PDF: {str(e)}")
+        else:
+            send_telegram_message(caption)
 
-        send_telegram(notification)
-
-        return {"ok": True}
-
-    except Exception as e:
-
-        print(
-            "FAX ERROR:",
-            type(e).__name__,
-            flush=True
+    # 2. Handle Fax Delivered
+    elif event_type == "fax.delivered":
+        send_telegram_message(
+            f"✅ <b>Fax Delivered Successfully</b>\n"
+            f"<b>To:</b> <code>{to_number}</code>\n"
+            f"<b>Pages:</b> {page_count}\n"
+            f"<b>Fax ID:</b> <code>{fax_id}</code>"
         )
 
-        return {"error": "fax failed"}, 500
+    # 3. Handle Fax Failed
+    elif event_type == "fax.failed":
+        failure_reason = payload.get("failure_reason", "Unknown failure reason")
+        send_telegram_message(
+            f"❌ <b>Fax Delivery Failed</b>\n"
+            f"<b>To:</b> <code>{to_number}</code>\n"
+            f"<b>Reason:</b> {failure_reason}\n"
+            f"<b>Fax ID:</b> <code>{fax_id}</code>"
+        )
+
+    return Response(status=200)
 
 
-# ======================
-# HEALTH CHECK
-# ======================
+@app.route("/telegram", methods=["POST"])
+def handle_telegram_webhook():
+    """Telegram Bot Webhook."""
+    update = request.get_json(silent=True) or {}
+    message = update.get("message") or {}
+    text = (message.get("text") or "").strip()
+    msg_id = message.get("message_id")
+    reply_to = message.get("reply_to_message")
 
-@app.route("/")
-def home():
+    if not text:
+        return Response(status=200)
 
-    return "OK"
+    # 1. Command: /status or /help
+    if text.lower() in ["/start", "/help", "/status"]:
+        help_text = (
+            f"🤖 <b>Telnyx Gateway Status</b>\n\n"
+            f"<b>Assigned Fax/SMS:</b> <code>{TELNYX_FAX_NUMBER or 'Not set'}</code>\n"
+            f"<b>Connection ID:</b> <code>{TELNYX_FAX_CONNECTION_ID or 'Not set'}</code>\n\n"
+            f"<b>Commands:</b>\n"
+            f"• <b>Send Fax:</b> <code>/fax &lt;to_number&gt; &lt;pdf_url&gt;</code>\n"
+            f"• <b>Send SMS:</b> Reply directly to any SMS notification message, or use:\n"
+            f"  <code>/sms &lt;to_number&gt; &lt;message&gt;</code>\n"
+            f"• <b>Status:</b> <code>/status</code>"
+        )
+        send_telegram_message(help_text, reply_to_message_id=msg_id)
+        return Response(status=200)
+
+    # 2. Command: /fax <to_number> <pdf_url>
+    if text.startswith("/fax"):
+        parts = text.split()
+        if len(parts) >= 3:
+            to_number = parts[1]
+            pdf_url = parts[2]
+
+            send_telegram_message(
+                f"⏳ Initiating outbound fax to <code>{to_number}</code>...",
+                reply_to_message_id=msg_id
+            )
+            result = send_telnyx_fax(to_number=to_number, media_url=pdf_url)
+
+            if result.get("success"):
+                send_telegram_message(
+                    f"📤 <b>Fax Queued</b>\n"
+                    f"<b>To:</b> <code>{to_number}</code>\n"
+                    f"<b>Fax ID:</b> <code>{result.get('fax_id')}</code>\n\n"
+                    f"You will receive a delivery confirmation once processed.",
+                    reply_to_message_id=msg_id
+                )
+            else:
+                send_telegram_message(
+                    f"❌ <b>Fax Error:</b> {result.get('error')}",
+                    reply_to_message_id=msg_id
+                )
+        else:
+            send_telegram_message(
+                "⚠️ <b>Usage:</b> <code>/fax &lt;to_number&gt; &lt;pdf_url&gt;</code>\n"
+                "Example:\n<code>/fax +18005550199 https://www.w3.org/WAI/ER/tests/xhtml/testfiles/resources/pdf/dummy.pdf</code>",
+                reply_to_message_id=msg_id
+            )
+        return Response(status=200)
+
+    # 3. Command: /sms <to_number> <text>
+    if text.startswith("/sms"):
+        parts = text.split(maxsplit=2)
+        if len(parts) == 3:
+            target_number = parts[1]
+            sms_body = parts[2]
+            if send_telnyx_sms(to_number=target_number, text=sms_body):
+                send_telegram_message(
+                    f"✅ SMS sent to <code>{target_number}</code>",
+                    reply_to_message_id=msg_id
+                )
+            else:
+                send_telegram_message(
+                    f"❌ Failed to send SMS to <code>{target_number}</code>",
+                    reply_to_message_id=msg_id
+                )
+        else:
+            send_telegram_message(
+                "⚠️ <b>Usage:</b> <code>/sms &lt;to_number&gt; &lt;message&gt;</code>",
+                reply_to_message_id=msg_id
+            )
+        return Response(status=200)
+
+    # 4. Direct Reply to an incoming SMS notification
+    if reply_to:
+        replied_msg_id = reply_to.get("message_id")
+        target_number = TELEGRAM_REPLY_MAP.get(replied_msg_id)
+
+        # Fallback: Extract from text if not in memory
+        if not target_number:
+            replied_text = reply_to.get("text", "")
+            match = re.search(r"From:\s*(\+?[0-9]{10,15})", replied_text)
+            if match:
+                target_number = match.group(1)
+
+        if target_number:
+            if send_telnyx_sms(to_number=target_number, text=text):
+                send_telegram_message(
+                    f"✅ Reply sent to <code>{target_number}</code>",
+                    reply_to_message_id=msg_id
+                )
+            else:
+                send_telegram_message(
+                    f"❌ Failed to send reply to <code>{target_number}</code>",
+                    reply_to_message_id=msg_id
+                )
+        else:
+            send_telegram_message(
+                "⚠️ Could not identify destination phone number for this reply.",
+                reply_to_message_id=msg_id
+            )
+
+    return Response(status=200)
 
 
-# ======================
-# RUN
-# ======================
-
+# ==============================================================================
+# MAIN ENTRYPOINT
+# ==============================================================================
 if __name__ == "__main__":
-
-    app.run(
-        host="0.0.0.0",
-        port=int(os.getenv("PORT", "10000"))
-    )
+    port = int(os.environ.get("PORT", 5000))
+    app.run(host="0.0.0.0", port=port)
