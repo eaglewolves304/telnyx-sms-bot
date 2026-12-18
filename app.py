@@ -71,9 +71,25 @@ def normalize_phone_number(num):
     return f"+{digits}"
 
 
+def get_telegram_file_url(file_id):
+    """Fetch direct download URL for a Telegram uploaded file."""
+    if not BOT_TOKEN or not file_id:
+        return None
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/getFile"
+    try:
+        resp = requests.get(url, params={"file_id": file_id}, timeout=10)
+        data = resp.json()
+        if data.get("ok"):
+            file_path = data["result"]["file_path"]
+            return f"https://api.telegram.org/file/bot{BOT_TOKEN}/{file_path}"
+    except Exception as e:
+        logger.error(f"Error fetching Telegram file URL: {e}")
+    return None
+
+
 def parse_fax_command(text):
     """
-    Parses:
+    Parses text commands:
       /fax <to> <pdf_url>
       /fax <from> <to> <pdf_url>
     """
@@ -103,6 +119,32 @@ def parse_fax_command(text):
         "to": normalize_phone_number(to_num),
         "url": pdf_url
     }
+
+
+def parse_attached_document_caption(caption):
+    """
+    Parses caption on an uploaded PDF:
+      /fax <to>
+      /fax <from> <to>
+      or plain numbers in caption
+    """
+    clean = re.sub(r"^/fax(@\w+)?\s*", "", caption.strip()).strip()
+    tokens = clean.split()
+    phone_tokens = [t for t in tokens if is_phone_number(t)]
+
+    if not phone_tokens:
+        return None
+
+    if len(phone_tokens) == 1:
+        return {
+            "from": normalize_phone_number(TELNYX_FAX_NUMBER),
+            "to": normalize_phone_number(phone_tokens[0])
+        }
+    else:
+        return {
+            "from": normalize_phone_number(phone_tokens[0]),
+            "to": normalize_phone_number(phone_tokens[1])
+        }
 
 
 def send_telegram_message(text, reply_to_message_id=None, target_chat_id=None):
@@ -254,10 +296,62 @@ def handle_telegram_webhook():
     update = request.get_json(silent=True) or {}
     message = update.get("message") or update.get("edited_message") or {}
     text = (message.get("text") or "").strip()
+    caption = (message.get("caption") or "").strip()
     msg_id = message.get("message_id")
     incoming_chat_id = str(message.get("chat", {}).get("id") or CHAT_ID)
     reply_to = message.get("reply_to_message")
+    document = message.get("document")
 
+    # --------------------------------------------------------------------------
+    # CASE 1: User uploaded a PDF Document
+    # --------------------------------------------------------------------------
+    if document:
+        file_name = document.get("file_name", "").lower()
+        mime_type = document.get("mime_type", "").lower()
+
+        if file_name.endswith(".pdf") or "pdf" in mime_type:
+            parsed_caption = parse_attached_document_caption(caption)
+            if parsed_caption:
+                file_id = document.get("file_id")
+                media_url = get_telegram_file_url(file_id)
+
+                if media_url:
+                    submit_msg = f"⏳ Submitting attached PDF fax from <code>{parsed_caption['from']}</code> to <code>{parsed_caption['to']}</code>..."
+                    send_telegram_message(submit_msg, reply_to_message_id=msg_id, target_chat_id=incoming_chat_id)
+
+                    result = send_telnyx_fax(
+                        to_number=parsed_caption["to"],
+                        media_url=media_url,
+                        from_number=parsed_caption["from"]
+                    )
+
+                    if result.get("success"):
+                        success_msg = "\n".join([
+                            "📤 <b>Fax Queued Successfully (From Attached File)</b>",
+                            f"<b>From:</b> <code>{result.get('from')}</code>",
+                            f"<b>To:</b> <code>{parsed_caption['to']}</code>",
+                            f"<b>Fax ID:</b> <code>{result.get('fax_id')}</code>"
+                        ])
+                        send_telegram_message(success_msg, reply_to_message_id=msg_id, target_chat_id=incoming_chat_id)
+                    else:
+                        err_msg = f"❌ <b>Fax Submission Error:</b>\n{result.get('error')}"
+                        send_telegram_message(err_msg, reply_to_message_id=msg_id, target_chat_id=incoming_chat_id)
+                else:
+                    send_telegram_message("❌ Failed to retrieve file from Telegram servers.", reply_to_message_id=msg_id, target_chat_id=incoming_chat_id)
+            else:
+                usage_msg = "\n".join([
+                    "⚠️ <b>PDF Received, but missing recipient number.</b>",
+                    "",
+                    "Please add the destination number in the <b>Caption</b>:",
+                    "• <code>/fax +18889992997</code>",
+                    "• <code>/fax +15619001133 +18889992997</code>"
+                ])
+                send_telegram_message(usage_msg, reply_to_message_id=msg_id, target_chat_id=incoming_chat_id)
+            return Response(status=200)
+
+    # --------------------------------------------------------------------------
+    # CASE 2: Text Commands
+    # --------------------------------------------------------------------------
     if not text:
         return Response(status=200)
 
@@ -271,7 +365,12 @@ def handle_telegram_webhook():
             f"<b>Default Number:</b> <code>{TELNYX_FAX_NUMBER}</code>",
             f"<b>Connection ID:</b> <code>{TELNYX_FAX_CONNECTION_ID}</code>",
             "",
-            "<b>Fax Commands:</b>",
+            "<b>Send Fax by Attaching File:</b>",
+            "Attach any PDF and put this in the caption:",
+            "• <code>/fax &lt;to_number&gt;</code>",
+            "• <code>/fax &lt;from_number&gt; &lt;to_number&gt;</code>",
+            "",
+            "<b>Send Fax via URL:</b>",
             "• <code>/fax &lt;to&gt; &lt;pdf_url&gt;</code>",
             "• <code>/fax &lt;from&gt; &lt;to&gt; &lt;pdf_url&gt;</code>",
             "",
@@ -282,7 +381,7 @@ def handle_telegram_webhook():
         send_telegram_message(msg, reply_to_message_id=msg_id, target_chat_id=incoming_chat_id)
         return Response(status=200)
 
-    # Command: /fax
+    # Command: /fax <to> <url> or /fax <from> <to> <url>
     if command == "/fax":
         parsed = parse_fax_command(text)
         if parsed:
@@ -309,11 +408,8 @@ def handle_telegram_webhook():
         else:
             usage_msg = "\n".join([
                 "⚠️ <b>Usage:</b>",
-                "• <code>/fax &lt;to_number&gt; &lt;pdf_url&gt;</code>",
-                "• <code>/fax &lt;from_number&gt; &lt;to_number&gt; &lt;pdf_url&gt;</code>",
-                "",
-                "<b>Example:</b>",
-                "<code>/fax +15619001133 +18889992997 https://www.w3.org/WAI/ER/tests/xhtml/testfiles/resources/pdf/dummy.pdf</code>"
+                "• Attach a PDF file and set caption: <code>/fax &lt;to_number&gt;</code>",
+                "• Or send URL: <code>/fax &lt;to_number&gt; &lt;pdf_url&gt;</code>"
             ])
             send_telegram_message(usage_msg, reply_to_message_id=msg_id, target_chat_id=incoming_chat_id)
         return Response(status=200)
