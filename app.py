@@ -23,8 +23,9 @@ TELNYX_FAX_NUMBER = os.environ.get("TELNYX_FAX_NUMBER", "").strip()
 TELNYX_FAX_CONNECTION_ID = os.environ.get("TELNYX_FAX_CONNECTION_ID", "").strip()
 RENDER_EXTERNAL_URL = os.environ.get("RENDER_EXTERNAL_URL", "https://telnyx-sms-bot.onrender.com").strip().rstrip("/")
 
-# Dynamic runtime default number (defaults to ENV, can be overridden via Telegram)
+# Dynamic runtime defaults (can be updated via Telegram commands on the fly)
 CURRENT_SENDER_NUMBER = TELNYX_FAX_NUMBER
+CURRENT_HEADER_TEXT = ""     # Text that appears right after "From:" on the printed fax header
 
 PROCESSED_EVENTS = {}       # event_id -> timestamp (deduplication)
 CALL_STATES = {}            # call_control_id -> dict(from, to, answered)
@@ -172,8 +173,8 @@ def send_telnyx_sms(to_number: str, text: str, from_number: str = None) -> bool:
         return False
 
 
-def send_telnyx_fax(to_number: str, media_url: str, from_number: str = None) -> dict:
-    """Send outbound Fax through Telnyx v2 API with custom Caller ID."""
+def send_telnyx_fax(to_number: str, media_url: str, from_number: str = None, header_text: str = None) -> dict:
+    """Send outbound Fax through Telnyx v2 API with custom Caller ID and Header Name."""
     if not TELNYX_API_KEY or not TELNYX_FAX_CONNECTION_ID:
         error_msg = "Missing TELNYX_API_KEY or TELNYX_FAX_CONNECTION_ID."
         logger.error(error_msg)
@@ -182,6 +183,9 @@ def send_telnyx_fax(to_number: str, media_url: str, from_number: str = None) -> 
     sender = from_number or CURRENT_SENDER_NUMBER or TELNYX_FAX_NUMBER
     if not sender:
         return {"success": False, "error": "No sender number provided or configured."}
+
+    # Use specified header text or fallback to global runtime setting
+    effective_header = (header_text if header_text is not None else CURRENT_HEADER_TEXT).strip()
 
     url = "https://api.telnyx.com/v2/faxes"
     headers = {
@@ -195,13 +199,17 @@ def send_telnyx_fax(to_number: str, media_url: str, from_number: str = None) -> 
         "media_url": media_url
     }
 
+    # Add header_text if provided (maximum 50 ASCII characters allowed by Telnyx)
+    if effective_header:
+        payload["header_text"] = effective_header[:50]
+
     try:
         resp = requests.post(url, json=payload, headers=headers, timeout=15)
         resp_data = resp.json()
         if resp.status_code in [200, 201, 202]:
             fax_id = resp_data.get("data", {}).get("id", "Unknown")
-            logger.info(f"Outbound fax queued: {fax_id} (From: {sender} To: {to_number})")
-            return {"success": True, "fax_id": fax_id, "from": sender}
+            logger.info(f"Outbound fax queued: {fax_id} (From: {sender}, Header: '{effective_header}' To: {to_number})")
+            return {"success": True, "fax_id": fax_id, "from": sender, "header_text": effective_header}
         else:
             errors = resp_data.get("errors", [{"detail": resp.text}])
             error_text = errors[0].get("detail", resp.text)
@@ -223,6 +231,7 @@ def health_check():
         "status": "online",
         "service": "Telnyx SMS, Voice & Fax Gateway",
         "current_active_sender": CURRENT_SENDER_NUMBER or TELNYX_FAX_NUMBER,
+        "current_header_text": CURRENT_HEADER_TEXT or "(None)",
         "configured_connection_id": TELNYX_FAX_CONNECTION_ID,
         "telegram_bot_token_set": bool(BOT_TOKEN),
         "telegram_chat_id_set": bool(CHAT_ID)
@@ -251,7 +260,7 @@ def set_telegram_webhook():
 @app.route("/telegram", methods=["POST"])
 def handle_telegram_webhook():
     """Telegram Bot Webhook."""
-    global CURRENT_SENDER_NUMBER
+    global CURRENT_SENDER_NUMBER, CURRENT_HEADER_TEXT
 
     update = request.get_json(silent=True) or {}
     message = update.get("message") or update.get("edited_message") or {}
@@ -269,22 +278,54 @@ def handle_telegram_webhook():
     if command in ["/start", "/help", "/status"]:
         status_msg = (
             f"🤖 <b>Telnyx Gateway Active</b>\n\n"
-            f"<b>Active Default Number:</b> <code>{CURRENT_SENDER_NUMBER or TELNYX_FAX_NUMBER}</code>\n"
-            f"<b>Connection ID:</b> <code>{TELNYX_FAX_CONNECTION_ID}</code>\n"
-            f"<b>Chat ID:</b> <code>{incoming_chat_id}</code>\n\n"
+            f"<b>Active Caller ID:</b> <code>{CURRENT_SENDER_NUMBER or TELNYX_FAX_NUMBER}</code>\n"
+            f"<b>Printed Header Name:</b> <code>{CURRENT_HEADER_TEXT or '(None - Blank)'}</code>\n"
+            f"<b>Connection ID:</b> <code>{TELNYX_FAX_CONNECTION_ID}</code>\n\n"
             f"<b>Fax Commands:</b>\n"
             f"• <code>/fax &lt;to&gt; &lt;pdf_url&gt;</code>\n"
-            f"• <code>/fax &lt;from&gt; &lt;to&gt; &lt;pdf_url&gt;</code> (Custom caller ID)\n\n"
+            f"• <code>/fax &lt;from&gt; &lt;to&gt; &lt;pdf_url&gt;</code>\n\n"
+            f"<b>Customization Commands:</b>\n"
+            f"• <code>/setname &lt;Company Name&gt;</code> (e.g. <code>/setname ACME Medical</code>)\n"
+            f"• <code>/setname clear</code> (to remove name)\n"
+            f"• <code>/setnumber &lt;phone_number&gt;</code> (change default caller ID)\n\n"
             f"<b>SMS Commands:</b>\n"
             f"• <code>/sms &lt;to&gt; &lt;message&gt;</code>\n"
-            f"• <code>/smsfrom &lt;from&gt; &lt;to&gt; &lt;msg&gt;</code>\n\n"
-            f"<b>Settings:</b>\n"
-            f"• <code>/setnumber &lt;new_default_number&gt;</code>"
+            f"• <code>/smsfrom &lt;from&gt; &lt;to&gt; &lt;msg&gt;</code>"
         )
         send_telegram_message(status_msg, reply_to_message_id=msg_id, target_chat_id=incoming_chat_id)
         return Response(status=200)
 
-    # 2. Command: /setnumber <number>
+    # 2. Command: /setname <Company Name>
+    if command == "/setname":
+        parts = text.split(maxsplit=1)
+        if len(parts) >= 2:
+            val = parts[1].strip()
+            if val.lower() == "clear":
+                CURRENT_HEADER_TEXT = ""
+                send_telegram_message(
+                    "✅ Fax Header Name cleared. The space next to 'From:' will be blank.",
+                    reply_to_message_id=msg_id,
+                    target_chat_id=incoming_chat_id
+                )
+            else:
+                CURRENT_HEADER_TEXT = val[:50]
+                send_telegram_message(
+                    f"✅ Fax Header Name set to: <b>{CURRENT_HEADER_TEXT}</b>\n"
+                    f"<i>Preview:</i> <code>From: {CURRENT_HEADER_TEXT}  {CURRENT_SENDER_NUMBER}</code>",
+                    reply_to_message_id=msg_id,
+                    target_chat_id=incoming_chat_id
+                )
+        else:
+            send_telegram_message(
+                "⚠️ <b>Usage:</b>\n"
+                "• <code>/setname ACME Corp</code> (Sets name next to 'From:')\n"
+                "• <code>/setname clear</code> (Clears it)",
+                reply_to_message_id=msg_id,
+                target_chat_id=incoming_chat_id
+            )
+        return Response(status=200)
+
+    # 3. Command: /setnumber <number>
     if command == "/setnumber":
         parts = text.split()
         if len(parts) >= 2:
@@ -303,7 +344,7 @@ def handle_telegram_webhook():
             )
         return Response(status=200)
 
-    # 3. Command: /fax [<from>] <to> <pdf_url>
+    # 4. Command: /fax [<from>] <to> <pdf_url>
     if command == "/fax":
         parts = text.split()
         from_num = None
@@ -322,17 +363,19 @@ def handle_telegram_webhook():
             pdf_url = parts[3]
 
         if to_num and pdf_url:
+            header_display = f" (Name: '{CURRENT_HEADER_TEXT}')" if CURRENT_HEADER_TEXT else ""
             send_telegram_message(
-                f"⏳ Submitting fax from <code>{from_num}</code> to <code>{to_num}</code>...",
+                f"⏳ Submitting fax from <code>{from_num}</code>{header_display} to <code>{to_num}</code>...",
                 reply_to_message_id=msg_id,
                 target_chat_id=incoming_chat_id
             )
             result = send_telnyx_fax(to_number=to_num, media_url=pdf_url, from_number=from_num)
 
             if result.get("success"):
+                name_info = f"\n<b>Header Name:</b> {result.get('header_text')}" if result.get("header_text") else ""
                 send_telegram_message(
                     f"📤 <b>Fax Queued Successfully</b>\n"
-                    f"<b>From:</b> <code>{result.get('from')}</code>\n"
+                    f"<b>From:</b> <code>{result.get('from')}</code>{name_info}\n"
                     f"<b>To:</b> <code>{to_num}</code>\n"
                     f"<b>Fax ID:</b> <code>{result.get('fax_id')}</code>",
                     reply_to_message_id=msg_id,
@@ -354,7 +397,7 @@ def handle_telegram_webhook():
             )
         return Response(status=200)
 
-    # 4. Command: /smsfrom <from> <to> <message>
+    # 5. Command: /smsfrom <from> <to> <message>
     if command == "/smsfrom":
         parts = text.split(maxsplit=3)
         if len(parts) == 4:
@@ -381,7 +424,7 @@ def handle_telegram_webhook():
             )
         return Response(status=200)
 
-    # 5. Command: /sms <to> <message>
+    # 6. Command: /sms <to> <message>
     if command == "/sms":
         parts = text.split(maxsplit=2)
         if len(parts) == 3:
@@ -407,7 +450,7 @@ def handle_telegram_webhook():
             )
         return Response(status=200)
 
-    # 6. Direct Reply to incoming SMS notification
+    # 7. Direct Reply to incoming SMS notification
     if reply_to:
         replied_msg_id = reply_to.get("message_id")
         target_number = TELEGRAM_REPLY_MAP.get(replied_msg_id)
